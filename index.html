@@ -771,8 +771,9 @@
 
     <!-- RESET ROW -->
     <div class="reset-row">
+      <button id="btn-play-pause" class="btn btn-accent">Pause</button>
       <button id="btn-reset-all" class="btn">Reset simulation</button>
-      <button id="btn-reset-time" class="btn btn-accent">Reset time</button>
+      <button id="btn-reset-time" class="btn">Reset time</button>
       <span class="reset-desc">
         "Reset simulation" restores defaults (10 N point load, 25 °C, AD8628, 80×) and restarts at 0 s.
         "Reset time" restarts only the clock at 0 s while keeping your current mass, temperature, and settings.
@@ -851,6 +852,9 @@
           <input id="chk-creep" type="checkbox" checked />
           <span>FSR creep under constant load</span>
         </label>
+        <div id="lbl-kcreep" style="font-size: 11px; color: var(--text-muted); margin: -6px 0 8px 23px; font-family: var(--mono);">
+          k_creep: 7.0% / dec (measured fit)
+        </div>
 
         <label class="checkbox-row">
           <input id="chk-temp" type="checkbox" checked />
@@ -1078,7 +1082,7 @@
         <li><strong>FSR406 sensor resistance:</strong> R_FSR ≈ 10 kΩ × (F / 1 N)<sup>−0.9</sup>. Separate from R1 = 2 kΩ. Below 0.2 N actuation force (point load) the FSR is open (10 MΩ), and it bottoms out at 200 Ω. Divider: V_FSR = 3.3 V × R1 / (R1 + R_FSR).</li>
         <li><strong>How the force is applied:</strong> Reference curve is for a Ø10 mm actuator. When spread over the whole 39.6 × 39.6 mm active area, resistance is ~35% lower at the same force, and actuation threshold rises to ~4 N (20× lower local pressure). Firmware is assumed calibrated for whichever setup is selected.</li>
         <li><strong>Temperature:</strong> The whole circuit is assumed at room temperature (25 °C reference). Self-heating is not modelled.</li>
-        <li><strong>Creep &amp; temperature sensitivity:</strong> Resistance falls 6% per decade of time under constant load (clock restarts when force changes or "Reset time" is clicked). FSR temperature sensitivity is +0.2%/°C.</li>
+        <li><strong>Creep &amp; temperature sensitivity:</strong> Resistance falls with a load-dependent creep rate fitted to your 150–1200 g FSR406 measurements: k_creep(m) = 6% + 13% × exp(−m / 400 g) per decade (~15%/dec at 150 g down to ~6.6%/dec at 1200 g; clock restarts when force changes or "Reset time" is clicked). FSR temperature sensitivity is +0.2%/°C.</li>
         <li><strong>Op amps:</strong> AD8628 has 1 µV offset, 0.002 µV/°C drift, output within 5 mV of rails. LM358 has 2 mV offset, 7 µV/°C drift, output limited to VCC − 1.5 V (1.8 V).</li>
         <li><strong>Fluctuation model (low statistical variability):</strong> Interference is a bounded, low-variance stray current of 0.5, 2 or 6 µA (low, medium, high) on the A0 wire plus a bounded sampling-kickback error (~3 mV/kΩ of source resistance: R1 ∥ R_FSR without op amp, ~1 Ω with AD8628).</li>
         <li><strong>ESP32 ADC:</strong> Ideal 12-bit, 0–3.3 V (1 LSB = 0.81 mV), ±2 LSB low-variance random noise. Mass = force ÷ 9.81 m/s². Firmware inverts the FSR curve with no creep correction.</li>
@@ -1109,6 +1113,7 @@
       avgSamples: 8,
       interference: 'medium',
       timeUnderLoad: 0.0,
+      paused: false,
       samplePhase: 0,
       avgBuffer: [],
       historyMain: [], // { t, vfsr, vEsp, fsrDriftMv, opampDriftMv }
@@ -1155,13 +1160,21 @@
       return Math.max(200, r);
     }
 
+    function getMeasuredCreepRate(force) {
+      const massG = (force / G) * 1000;
+      // Fitted to measured FSR406 curves (150 g to 1200 g, 0-35 s):
+      // ~15.0% at 150 g, ~12.1% at 300 g, ~10.2% at 450 g, ~8.9% at 600 g, ~7.4% at 900 g, ~6.6% at 1200 g
+      return 0.06 + 0.13 * Math.exp(-massG / 400);
+    }
+
     function computeEffectiveRFSR(force, areaMode, tSec, tempC, creepOn, tempOn) {
       const fAct = getActuationForce(areaMode);
       if (force < fAct) {
         return { rEff: 1e7, rBase: 1e7, actuated: false };
       }
       const rBase = computeBaseRFSR(force, areaMode);
-      const creepFactor = creepOn ? Math.max(0.25, 1 - 0.06 * Math.log10(Math.max(tSec, 1))) : 1.0;
+      const kCreep = getMeasuredCreepRate(force);
+      const creepFactor = creepOn ? Math.max(0.25, 1 - kCreep * Math.log10(Math.max(tSec, 1))) : 1.0;
       const tempFactor = tempOn ? (1 + 0.002 * (tempC - 25.0)) : 1.0;
       const rEff = Math.max(200, rBase * creepFactor * tempFactor);
       return { rEff, rBase, actuated: true };
@@ -1290,6 +1303,12 @@
         el.inputMass.value = massG;
       }
 
+      const lblKcreep = document.getElementById('lbl-kcreep');
+      if (lblKcreep) {
+        const kPct = (getMeasuredCreepRate(state.force) * 100).toFixed(1);
+        lblKcreep.textContent = `k_creep: ${kPct}% / dec (measured fit)`;
+      }
+
       document.querySelectorAll('.preset-btn').forEach(btn => {
         const f = parseFloat(btn.dataset.force);
         btn.classList.toggle('active', Math.abs(f - state.force) < 0.05);
@@ -1358,16 +1377,26 @@
       state.historyFluct = [];
     });
 
+    // Play / Pause button
+    const btnPlayPause = document.getElementById('btn-play-pause');
+    btnPlayPause.addEventListener('click', () => {
+      state.paused = !state.paused;
+      btnPlayPause.textContent = state.paused ? 'Play' : 'Pause';
+    });
+
     // Reset time ONLY
     document.getElementById('btn-reset-time').addEventListener('click', () => {
       state.timeUnderLoad = 0;
       state.historyMain = [];
       state.historyFluct = [];
       state.avgBuffer = [];
+      stepSimulation(true);
     });
 
     // Reset entire simulation
     document.getElementById('btn-reset-all').addEventListener('click', () => {
+      state.paused = false;
+      btnPlayPause.textContent = 'Pause';
       state.temp = 25.0;
       state.speed = 80;
       state.areaMode = 'point';
@@ -1480,9 +1509,12 @@
     // Simulation Step (called at ~15 Hz)
     const DT_REAL = 1 / 15;
 
-    function stepSimulation() {
-      state.timeUnderLoad += DT_REAL * state.speed;
-      state.samplePhase += 0.37;
+    function stepSimulation(forceRefresh = false) {
+      if (state.paused && !forceRefresh) return;
+      if (!forceRefresh) {
+        state.timeUnderLoad += DT_REAL * state.speed;
+        state.samplePhase += 0.37;
+      }
 
       const { rEff, rBase } = computeEffectiveRFSR(
         state.force,
@@ -1521,7 +1553,8 @@
       let vComp = vEspFiltered;
       if (state.creepEnabled && state.force >= getActuationForce(state.areaMode) && vEspFiltered > 0.008 && vEspFiltered < VCC - 0.001) {
         const rEst = R1 * (VCC / vEspFiltered - 1);
-        const creepFactor = Math.max(0.25, 1 - 0.06 * Math.log10(Math.max(state.timeUnderLoad, 1)));
+        const kCreep = getMeasuredCreepRate(state.force);
+        const creepFactor = Math.max(0.25, 1 - kCreep * Math.log10(Math.max(state.timeUnderLoad, 1)));
         const rComp = Math.max(200, rEst / creepFactor);
         vComp = dividerVoltage(rComp);
       }
